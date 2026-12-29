@@ -8106,12 +8106,59 @@ function barcodeQuad(p, q) {
 	const e = Math.max(3, w * .012);
 	return apply(S, rect(x0 - e, top - 3, x1 + e + 1, bot + 4));
 }
+/* A caption printed in another size or height than its value ("UK" small, "4" big) gets a box of its own, so the value alone is matched and redrawn. */
+function uncaption(p, it) {
+	const text = it.text.trim(), m = CAP_VALUE.exec(text);
+	let field, cap, value;
+	if (m) [field, cap, value] = [CAPTIONS[m[1].toLowerCase()], m[1] + m[2], m[3]];
+	else for (const [f, rx] of PREFIX) {
+		const x = rx.exec(text);
+		if (x) {
+			[field, cap, value] = [f, x[1], x[2]];
+			break;
+		}
+	}
+	if (!field) return [it];
+	cap = cap.trim();
+	value = value.trim();
+	const [w, h] = quadSize(it.quad), k = clamp(80 / h, 1, 4), H = localToImage(it.quad), W = Math.round(w * k), T = Math.round(h * k);
+	const g = gray(warp(p, mul(H, [1 / k, 0, 0, 0, 1 / k, 0, 0, 0, 1]), W, T, { inverse: true, cubic: true, edge: true })).data;
+	const bg = percentile(g, 50), far = Float32Array.from(g, (v) => Math.abs(v - bg)), cut = percentile(far, 98) * .5;
+	if (cut < 12) return [it];
+	const { n, stats } = components(mask8(W, T, Uint8Array.from(far, (v) => v > cut ? 1 : 0))), all = [];
+	for (let i = 1; i < n; i++) {
+		const [x, y, bw, bh, size] = stats.subarray(i * 5, i * 5 + 5);
+		if (size > 5) all.push([x, y, x + bw, y + bh]);
+	}
+	const tall = all.filter((b) => b[3] - b[1] > .3 * T && b[2] - b[0] < .5 * W).sort((a, b) => a[0] - b[0]);
+	const gaps = [];
+	let end = null;
+	for (const b of tall) {
+		if (end !== null && b[0] > end) gaps.push([end, b[0]]);
+		end = Math.max(end ?? 0, b[2]);
+	}
+	const before = cap.split(/\s+/).length, breaks = before + value.split(/\s+/).length - 1;
+	const wide = gaps.sort((a, b) => b[1] - b[0] - (a[1] - a[0])).slice(0, breaks).sort((a, b) => a[0] - b[0]);
+	if (wide.length < breaks) return [it];
+	const [l, r] = wide[before - 1], box = (bs) => [Math.min(...bs.map((b) => b[0])), percentile(bs.map((b) => b[1]), 50), Math.max(...bs.map((b) => b[2])), percentile(bs.map((b) => b[3]), 50)];
+	const a = box(tall.filter((b) => b[2] <= l + 1)), b = box(tall.filter((b) => b[0] >= r - 1)), ha = a[3] - a[1], hb = b[3] - b[1];
+	if (Math.abs(Math.log(ha / hb)) < .12 && Math.abs(a[3] - b[3]) < .15 * hb) return [it];
+	const part = (bs, words, kind, left, right) => {
+		const own = tall.filter((c) => c[0] >= bs[0] - 1 && c[2] <= bs[2] + 1), top = Math.min(...own.map((c) => c[1])), low = Math.max(...own.map((c) => c[3])), e = Math.max(2 * k, .14 * (low - top));
+		const under = Math.min(...all.filter((c) => c[1] >= low && c[2] > bs[0] && c[0] < bs[2]).map((c) => c[1]), Infinity);
+		const quad = apply(H, rect(Math.max(bs[0] - e, left) / k, (top - e) / k, Math.min(bs[2] + e, right) / k, Math.min(low + e, (low + under) / 2) / k));
+		return { ...it, text: words, quad, kind };
+	};
+	const mid = (l + r) / 2;
+	return [part(a, cap, ["other", "{value}", "none"], -Infinity, mid), { ...part(b, value, [field, "{value}", "sure"], mid, Infinity), line: it.box }];
+}
 function classify(items, codes, back = (q) => q) {
 	const kind = items.map(() => null), known = new Set(codes.filter((c) => c.onLabel).map((c) => zeros(c.text)));
 	items.forEach((it, i) => {
 		const t = it.text.trim(), d = t.replace(/[\s-]/g, "");
 		let m;
-		if (it.slice) kind[i] = [
+		if (it.kind) kind[i] = it.kind;
+		else if (it.slice) kind[i] = [
 			"barcode_text",
 			"{value}",
 			"sure"
@@ -8199,9 +8246,9 @@ function classify(items, codes, back = (q) => q) {
 		if (c.length) use(c[0], "colour", "{value}", hits(c[0]) >= .6 ? "sure" : "guess");
 	}
 	if (!taken.has("product_name")) {
-		const near = items.filter((_, i) => ["sku", "colour"].includes(kind[i]?.[0])).map((o) => o.box);
+		const near = items.filter((_, i) => ["sku", "colour"].includes(kind[i]?.[0])).map((o) => o.line || o.box);
 		const gap = (b) => near.length ? Math.min(...near.map((n) => Math.hypot(b[0] - n[0], Math.max(0, n[1] - b[3], b[1] - n[3])) / Math.max(n[3] - n[1], 1))) : 0;
-		const v = (i) => (items[i].box[3] - items[i].box[1]) * T(i).length ** .3 / (1 + gap(items[i].box)), c = open.filter((i) => (T(i).match(/[a-z]/gi) || []).length >= 4 && !T(i).includes(".")).sort((a, b) => v(b) - v(a));
+		const v = (i) => quadSize(items[i].quad)[1] * T(i).length ** .3 / (1 + gap(items[i].box)), c = open.filter((i) => (T(i).match(/[a-z]/gi) || []).length >= 4 && !T(i).includes(".")).sort((a, b) => v(b) - v(a));
 		if (c.length) use(c[0], "product_name", "{value}", "guess");
 	}
 	const out = items.map((it, i) => {
@@ -8280,6 +8327,8 @@ async function detect(p, plane = null, findPlane = true, say = () => {}) {
 	if (!plane && findPlane && lines.length > 1) {
 		say("Finding the label");
 		plane = findLabel(p, lines);
+		const keys = lines.filter((l) => CAP_VALUE.test(l.text.trim()) || PREFIX.some(([, rx]) => rx.test(l.text.trim())));
+		if (plane && keys.length > 1 && !keys.some((l) => contains(plane, centre(l.quad)))) plane = null;
 	}
 	let inside = [], outside = lines, P = null, Pi = null, flat = null;
 	if (plane) {
@@ -8342,12 +8391,16 @@ async function detect(p, plane = null, findPlane = true, say = () => {}) {
 			});
 			continue;
 		}
-		items.push({
+		const flatBox = (q) => bounds(P ? apply(P, q) : q);
+		for (const x of uncaption(p, {
 			text: restoreSpaces(p, quad, l.text),
 			confidence: l.confidence,
 			quad,
 			onLabel: on,
-			box: bounds(P ? apply(P, quad) : quad)
+			box: flatBox(quad)
+		})) items.push({
+			...x,
+			box: flatBox(x.quad)
 		});
 	}
 	return {
